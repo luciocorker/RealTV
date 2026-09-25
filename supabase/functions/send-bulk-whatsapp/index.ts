@@ -101,6 +101,8 @@ serve(async (req) => {
     let sent = 0;
     let failed = 0;
     const errors: string[] = [];
+    // Per-recipient outcome so the admin UI can track who received the message
+    const results: { userId: string; status: "sent" | "failed"; error?: string }[] = [];
 
     for (const user of usersWithPhone) {
       let phone = user.whatsapp_number.replace(/\D/g, "");
@@ -156,13 +158,16 @@ serve(async (req) => {
         const waResult = await waResponse.json();
         if (waResult.idMessage) {
           sent++;
+          results.push({ userId: user.id, status: "sent" });
         } else {
           failed++;
           errors.push(`${user.name || user.username}: ${JSON.stringify(waResult)}`);
+          results.push({ userId: user.id, status: "failed", error: JSON.stringify(waResult) });
         }
       } catch (err) {
         failed++;
         errors.push(`${user.name || user.username}: ${err.message}`);
+        results.push({ userId: user.id, status: "failed", error: err.message });
       }
 
       // Small delay to avoid rate limiting
@@ -171,11 +176,13 @@ serve(async (req) => {
 
     return new Response(
       JSON.stringify({
+        version: 2,
         total: usersWithPhone.length,
         sent,
         failed,
         skippedNoPhone: (users || []).length - usersWithPhone.length,
         errors: errors.slice(0, 10),
+        results,
       }),
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );

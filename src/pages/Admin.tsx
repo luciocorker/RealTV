@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Users, CheckCircle, XCircle, Shield, Search, Send, MessageSquare, ImagePlus, X, Upload, Trash2, Pencil, Check, UserPlus, Mail, Store, Coins, KeyRound } from "lucide-react";
+import { Users, CheckCircle, XCircle, Shield, Search, Send, MessageSquare, ImagePlus, X, Upload, Trash2, Pencil, Check, UserPlus, Mail, Store, Coins, KeyRound, History, RotateCcw, Square } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import {
   AlertDialog,
@@ -38,6 +38,21 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
+import { Progress } from "@/components/ui/progress";
+import {
+  applyResults,
+  computeFingerprint,
+  createCampaign,
+  deleteCampaign,
+  loadCampaigns,
+  notReceivedIds,
+  saveCampaign,
+  type WaCampaign,
+  type WaCampaignResult,
+} from "@/lib/whatsappTracking";
+
+/** Recipients per edge-function call — keeps every call well under the Free-plan 150s limit */
+const WA_CHUNK_SIZE = 50;
 
 interface SubscriptionUser {
   id: string;
@@ -77,7 +92,24 @@ export default function AdminPage() {
   const [msgImageUrl, setMsgImageUrl] = useState("");
   const [imageUploading, setImageUploading] = useState(false);
   const [msgSending, setMsgSending] = useState(false);
-  const [msgResult, setMsgResult] = useState<{ sent: number; failed: number; skippedNoPhone: number; errorMsg?: string; errors?: string[] } | null>(null);
+  const [msgResult, setMsgResult] = useState<{
+    sent: number;
+    failed: number;
+    skippedNoPhone: number;
+    skippedAlreadyReceived?: number;
+    notReceived?: number;
+    stopped?: boolean;
+    failedList?: { name: string; error: string }[];
+    errorMsg?: string;
+  } | null>(null);
+
+  // WhatsApp delivery tracking (browser-local — see src/lib/whatsappTracking.ts)
+  const [waSkipReceived, setWaSkipReceived] = useState(true);
+  const [waCampaign, setWaCampaign] = useState<WaCampaign | null>(null);
+  const [waCampaigns, setWaCampaigns] = useState<WaCampaign[]>([]);
+  const [waProgress, setWaProgress] = useState<{ batch: number; totalBatches: number; sent: number; failed: number } | null>(null);
+  const [waTrackedOpen, setWaTrackedOpen] = useState(true);
+  const waStopRef = useRef(false);
 
   // Bulk email state
   const [emailTarget, setEmailTarget] = useState<"expired" | "active" | "all" | "selected">("expired");
@@ -147,6 +179,25 @@ export default function AdminPage() {
       fetchUsers();
     }
   }, [isAdmin]);
+
+  // Load the WhatsApp campaigns tracked in this browser
+  useEffect(() => {
+    if (isAdmin) setWaCampaigns(loadCampaigns());
+  }, [isAdmin]);
+
+  // Identify "the same message" while composing so we can show who would be skipped
+  useEffect(() => {
+    if (!msgText.trim()) {
+      setWaCampaign(null);
+      return;
+    }
+    let cancelled = false;
+    computeFingerprint(msgText, msgLinkUrl, msgImageUrl).then((fp) => {
+      if (cancelled) return;
+      setWaCampaign((prev) => (prev?.fp === fp ? prev : loadCampaigns().find((c) => c.fp === fp) ?? null));
+    });
+    return () => { cancelled = true; };
+  }, [msgText, msgLinkUrl, msgImageUrl]);
 
   const fetchUsers = async () => {
     setLoading(true);
@@ -231,40 +282,154 @@ export default function AdminPage() {
     e.target.value = "";
   };
 
+  /** Send `recipientIds` in 50-person batches, persisting progress after every batch. */
+  const runWaSend = async (
+    recipientIds: string[],
+    campaign: WaCampaign,
+    skipped: { noPhone: number; duplicatePhone: number; alreadyReceived: number }
+  ) => {
+    if (!user || recipientIds.length === 0) return;
+    setMsgSending(true);
+    setMsgResult(null);
+    setWaProgress(null);
+    waStopRef.current = false;
+
+    const totalBatches = Math.ceil(recipientIds.length / WA_CHUNK_SIZE);
+    const nameById = new Map(users.map((u) => [u.id, u.name || u.username || u.whatsapp_number]));
+    let working = campaign;
+    let sent = 0;
+    let failed = 0;
+    let stopped = false;
+    let errorMsg: string | undefined;
+    const failedList: { name: string; error: string }[] = [];
+
+    for (let batch = 0; batch < totalBatches; batch++) {
+      if (waStopRef.current) { stopped = true; break; }
+      setWaProgress({ batch: batch + 1, totalBatches, sent, failed });
+      const chunk = recipientIds.slice(batch * WA_CHUNK_SIZE, (batch + 1) * WA_CHUNK_SIZE);
+      try {
+        const response = await fetch(`${SUPABASE_URL}/functions/v1/send-bulk-whatsapp`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "Authorization": `Bearer ${ANON_KEY}`, "apikey": ANON_KEY },
+          body: JSON.stringify({
+            message: campaign.message,
+            target: "selected",
+            userIds: chunk,
+            adminUserId: user.id,
+            ...(campaign.linkUrl.trim() ? { linkUrl: campaign.linkUrl.trim() } : {}),
+            ...(campaign.imageUrl.trim() ? { imageUrl: campaign.imageUrl.trim() } : {}),
+          }),
+        });
+        const text = await response.text();
+        let data;
+        try { data = JSON.parse(text); } catch { throw new Error(`Status ${response.status}: ${text.slice(0, 200)}`); }
+        if (!response.ok) throw new Error(data.error || `Status ${response.status}: ${text.slice(0, 200)}`);
+        if (data.version !== 2 || !Array.isArray(data.results)) {
+          throw new Error(`The deployed send-bulk-whatsapp function is out of date (version ${data.version ?? "old"}). In Supabase → Edge Functions → send-bulk-whatsapp, paste the updated code and click Deploy, then try again.`);
+        }
+        const results: WaCampaignResult[] = data.results;
+        sent += results.filter((r) => r.status === "sent").length;
+        failed += results.filter((r) => r.status === "failed").length;
+        for (const r of results) {
+          if (r.status === "failed") failedList.push({ name: nameById.get(r.userId) || r.userId, error: r.error || "Unknown error" });
+        }
+        working = applyResults(working, results);
+      } catch (err: unknown) {
+        console.error("Bulk message error:", err);
+        errorMsg = err instanceof Error ? err.message : "Unknown error";
+        break; // this batch and the rest stay "not received" — resumable
+      }
+      // Persist after every batch so a closed tab loses at most one batch
+      const saved = saveCampaign(working);
+      setWaCampaign(working);
+      setWaCampaigns(saved);
+    }
+
+    setWaProgress(null);
+    setMsgSending(false);
+    const remaining = notReceivedIds(working).length;
+    setMsgResult({
+      sent,
+      failed,
+      skippedNoPhone: skipped.noPhone,
+      skippedAlreadyReceived: skipped.alreadyReceived,
+      notReceived: remaining,
+      stopped,
+      failedList: failedList.slice(0, 25),
+      errorMsg,
+    });
+
+    if (errorMsg) {
+      toast({ title: "WhatsApp send failed", description: errorMsg, variant: "destructive" });
+    } else if (stopped) {
+      toast({ title: "Send stopped", description: `${remaining} people still haven't received this message — use "Resend to not-received" to finish.` });
+    } else if (failed > 0) {
+      toast({ title: `${failed} WhatsApp message${failed === 1 ? "" : "s"} failed`, description: `${sent} sent. Failed recipients are listed in the result — use "Resend to not-received" to retry.`, variant: "destructive" });
+    } else {
+      toast({ title: "WhatsApp messages sent", description: `${sent} accepted by WhatsApp${remaining > 0 ? ` · ${remaining} still not received` : ""}.` });
+    }
+  };
+
   const sendBulkMessage = async () => {
     if (!msgText.trim() || !user) return;
     if (msgTarget === "selected" && selectedUserIds.size === 0) return;
     if (msgTarget === "new" && newUsersForMsg.length === 0) return;
-    setMsgSending(true);
-    setMsgResult(null);
-    try {
-      const body: Record<string, unknown> = { message: msgText, target: msgTarget, adminUserId: user.id };
-      if (msgTarget === "selected") body.userIds = Array.from(selectedUserIds);
-      if (msgTarget === "new") {
-        body.target = "selected";
-        body.userIds = newUsersForMsg.map((u) => u.id);
-      }
-      if (msgLinkUrl.trim()) body.linkUrl = msgLinkUrl.trim();
-      if (msgImageUrl.trim()) body.imageUrl = msgImageUrl.trim();
-      const response = await fetch(
-        `${SUPABASE_URL}/functions/v1/send-bulk-whatsapp`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "Authorization": `Bearer ${ANON_KEY}`, "apikey": ANON_KEY },
-          body: JSON.stringify(body),
-        }
-      );
-      const text = await response.text();
-      console.log("Edge function response:", response.status, text);
-      let data;
-      try { data = JSON.parse(text); } catch { throw new Error(`Status ${response.status}: ${text.slice(0, 200)}`); }
-      if (!response.ok) throw new Error(data.error || `Status ${response.status}: ${text.slice(0, 200)}`);
-      setMsgResult({ sent: data.sent, failed: data.failed, skippedNoPhone: data.skippedNoPhone, errors: data.errors });
-    } catch (err: unknown) {
-      console.error("Bulk message error:", err);
-      setMsgResult({ sent: 0, failed: -1, skippedNoPhone: 0, errorMsg: err instanceof Error ? err.message : "Unknown error" });
+    if (waPlan.eligible.length === 0) {
+      setMsgResult({ sent: 0, failed: 0, skippedNoPhone: waPlan.noPhone, notReceived: 0 });
+      return;
     }
-    setMsgSending(false);
+
+    const fp = await computeFingerprint(msgText, msgLinkUrl, msgImageUrl);
+    const existing = loadCampaigns().find((c) => c.fp === fp) ?? null;
+    const targeted = existing
+      ? Array.from(new Set([...existing.targeted, ...waPlan.eligible.map((u) => u.id)]))
+      : waPlan.eligible.map((u) => u.id);
+    const campaign = existing
+      ? { ...existing, targeted, target: msgTarget, updatedAt: new Date().toISOString() }
+      : createCampaign(fp, msgText, msgLinkUrl, msgImageUrl, msgTarget, targeted);
+
+    const receivedSet = new Set(campaign.received);
+    const alreadyReceived = waSkipReceived
+      ? waPlan.eligible.reduce((n, u) => n + (receivedSet.has(u.id) ? 1 : 0), 0)
+      : 0;
+    const receivers = (waSkipReceived ? waPlan.eligible.filter((u) => !receivedSet.has(u.id)) : waPlan.eligible)
+      .map((u) => u.id);
+
+    if (receivers.length === 0) {
+      setMsgResult({
+        sent: 0,
+        failed: 0,
+        skippedNoPhone: waPlan.noPhone,
+        skippedAlreadyReceived: alreadyReceived,
+        notReceived: 0,
+      });
+      return;
+    }
+
+    setWaCampaign(campaign);
+    setWaCampaigns(saveCampaign(campaign));
+    await runWaSend(receivers, campaign, {
+      noPhone: waPlan.noPhone,
+      duplicatePhone: waPlan.duplicatePhone,
+      alreadyReceived,
+    });
+  };
+
+  /** Resume / retry: send only to people who have not been confirmed as received yet. */
+  const resendUnreceived = async () => {
+    if (!waCampaign || !user) return;
+    const ids = notReceivedIds(waCampaign);
+    if (ids.length === 0) return;
+    await runWaSend(ids, waCampaign, { noPhone: 0, duplicatePhone: 0, alreadyReceived: 0 });
+  };
+
+  const stopWaSend = () => {
+    waStopRef.current = true;
+  };
+
+  const removeTrackedCampaign = (fp: string) => {
+    setWaCampaigns(deleteCampaign(fp));
+    if (waCampaign?.fp === fp) setWaCampaign(null);
   };
 
   const sendBulkEmail = async () => {
@@ -316,6 +481,45 @@ export default function AdminPage() {
   const newCutoff = new Date(now.getTime() - newUsersDays * 24 * 60 * 60 * 1000);
   const newUsers = users.filter((u) => u.created_at && new Date(u.created_at) >= new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000));
   const newUsersForMsg = users.filter((u) => u.user_type !== "admin" && u.created_at && new Date(u.created_at) >= newCutoff);
+
+  // WhatsApp recipient plan — mirrors the edge function's target rules, dedupes phone numbers
+  const waPlan = useMemo(() => {
+    let pool: SubscriptionUser[];
+    if (msgTarget === "selected") {
+      pool = users.filter((u) => selectedUserIds.has(u.id));
+    } else if (msgTarget === "new") {
+      pool = newUsersForMsg;
+    } else {
+      const base = users.filter((u) => u.user_type !== "admin");
+      const nowMs = Date.now();
+      pool =
+        msgTarget === "active"
+          ? base.filter((u) => u.expiration_date && new Date(u.expiration_date).getTime() > nowMs)
+          : msgTarget === "expired"
+          ? base.filter((u) => !u.expiration_date || new Date(u.expiration_date).getTime() <= nowMs)
+          : base;
+    }
+    const seenPhones = new Set<string>();
+    const eligible: SubscriptionUser[] = [];
+    let noPhone = 0;
+    let duplicatePhone = 0;
+    for (const u of pool) {
+      const digits = (u.whatsapp_number || "").replace(/\D/g, "");
+      if (!digits) { noPhone++; continue; }
+      const phone = digits.startsWith("0") ? `27${digits.slice(1)}` : digits;
+      if (seenPhones.has(phone)) { duplicatePhone++; continue; }
+      seenPhones.add(phone);
+      eligible.push(u);
+    }
+    return { eligible, noPhone, duplicatePhone };
+  }, [users, msgTarget, selectedUserIds, newUsersForMsg]);
+
+  const waAlreadyReceivedCount = useMemo(() => {
+    const received = new Set(waCampaign?.received ?? []);
+    return waPlan.eligible.reduce((n, u) => n + (received.has(u.id) ? 1 : 0), 0);
+  }, [waPlan, waCampaign]);
+  const waWillReceiveCount = waSkipReceived ? waPlan.eligible.length - waAlreadyReceivedCount : waPlan.eligible.length;
+  const waNotReceivedCount = waCampaign ? notReceivedIds(waCampaign).length : 0;
 
   const filteredUsers = users.filter((u) => {
     const matchesSearch =
@@ -1668,37 +1872,190 @@ export default function AdminPage() {
               )}
             </div>
 
-            {/* Send button & result */}
-            <div className="flex flex-col sm:flex-row items-start sm:items-center gap-4 pt-2">
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={sendBulkMessage}
-                disabled={msgSending || !msgText.trim()}
-                className="w-full sm:w-auto"
-              >
-                <Send className="w-4 h-4 mr-2" />
-                {msgSending ? "Sending..." : "Send Messages"}
-              </Button>
+            {/* Delivery tracking snapshot */}
+            <div className="rounded-lg border border-gray-700 bg-gray-800/40 p-3 space-y-2">
+              <div className="flex items-start gap-2 text-sm text-gray-300">
+                <History className="w-4 h-4 text-green-400 mt-0.5 shrink-0" />
+                <span>
+                  <strong className="text-white">{waWillReceiveCount}</strong> will receive
+                  {waSkipReceived && waAlreadyReceivedCount > 0 && (
+                    <> · ⏭️ {waAlreadyReceivedCount} already received this message (skipped)</>
+                  )}
+                  {waPlan.noPhone > 0 && <> · 🚫 {waPlan.noPhone} without a phone number</>}
+                  {waPlan.duplicatePhone > 0 && <> · 👥 {waPlan.duplicatePhone} duplicate phone</>}
+                </span>
+              </div>
+              <label className="flex items-start gap-2 cursor-pointer">
+                <Checkbox
+                  checked={waSkipReceived}
+                  onCheckedChange={(checked) => setWaSkipReceived(checked === true)}
+                  className="mt-0.5 border-gray-600"
+                />
+                <span className="text-xs text-gray-400 cursor-pointer" onClick={() => setWaSkipReceived((v) => !v)}>
+                  Skip people who already received this exact message (recommended)
+                  {waCampaign && waCampaign.received.length > 0 && (
+                    <> — tracked here: <span className="text-gray-300">{waCampaign.received.length} received</span>, {waNotReceivedCount} not yet</>
+                  )}
+                </span>
+              </label>
+              <p className="text-[11px] text-gray-500">
+                Delivery tracking is stored in this browser only. Identical text + link + image = the same message, so re-sending skips everyone who already got it.
+              </p>
+            </div>
 
-              {msgResult && (
+            {/* Send controls & progress */}
+            <div className="space-y-3 pt-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={sendBulkMessage}
+                  disabled={msgSending || !msgText.trim() || waWillReceiveCount === 0}
+                >
+                  <Send className="w-4 h-4 mr-2" />
+                  {msgSending ? "Sending..." : `Send to ${waWillReceiveCount}`}
+                </Button>
+                {msgSending && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={stopWaSend}
+                    className="border-red-800 text-red-400 hover:bg-red-950 hover:text-red-300"
+                  >
+                    <Square className="w-3.5 h-3.5 mr-2" />
+                    Stop
+                  </Button>
+                )}
+                {!msgSending && waCampaign && waNotReceivedCount > 0 && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={resendUnreceived}
+                    className="border-green-800 text-green-400 hover:bg-green-950 hover:text-green-300"
+                  >
+                    <RotateCcw className="w-4 h-4 mr-2" />
+                    Resend to not-received ({waNotReceivedCount})
+                  </Button>
+                )}
+              </div>
+
+              {waProgress && (
+                <div className="space-y-1.5">
+                  <div className="flex justify-between text-xs text-gray-400">
+                    <span>
+                      Batch {waProgress.batch} of {waProgress.totalBatches} · {waProgress.sent} sent
+                      {waProgress.failed > 0 && ` · ${waProgress.failed} failed`}
+                    </span>
+                    <span>{Math.round(((waProgress.batch - 1) / waProgress.totalBatches) * 100)}%</span>
+                  </div>
+                  <Progress value={((waProgress.batch - 1) / waProgress.totalBatches) * 100} className="h-2 bg-gray-800" />
+                </div>
+              )}
+
+              {msgResult && (msgResult.errorMsg && msgResult.sent === 0 && msgResult.failed === 0 ? (
+                <div className="text-sm text-red-400">Failed: {msgResult.errorMsg}</div>
+              ) : (
                 <div className="text-sm space-y-1">
-                  {msgResult.failed === -1 ? (
-                    <span className="text-red-400">Failed: {msgResult.errorMsg || "Unknown error"}</span>
-                  ) : (
-                    <>
-                      <span className="text-gray-300">
-                        ✅ {msgResult.sent} sent
-                        {msgResult.failed > 0 && <>, ❌ {msgResult.failed} failed</>}
-                        {msgResult.skippedNoPhone > 0 && (
-                          <>, ⏭️ {msgResult.skippedNoPhone} skipped (no phone)</>)}
-                      </span>
-                      {msgResult.errors && msgResult.errors.length > 0 && (
-                        <div className="text-red-400 text-xs mt-1">
-                          {msgResult.errors.map((e, i) => <div key={i}>{e}</div>)}
-                        </div>
-                      )}
-                    </>
+                  <span className="text-gray-300">
+                    ✅ {msgResult.sent} sent
+                    {msgResult.failed > 0 && <>, ❌ {msgResult.failed} failed</>}
+                    {(msgResult.skippedAlreadyReceived ?? 0) > 0 && <>, ⏭️ {msgResult.skippedAlreadyReceived} skipped (already received)</>}
+                    {msgResult.skippedNoPhone > 0 && <>, 🚫 {msgResult.skippedNoPhone} skipped (no phone)</>}
+                  </span>
+                  {msgResult.errorMsg && (
+                    <div className="text-red-400 text-xs">
+                      Error: {msgResult.errorMsg} — {msgResult.notReceived ?? 0} still haven't received this message. Use "Resend to not-received".
+                    </div>
+                  )}
+                  {!msgResult.errorMsg && msgResult.stopped && (
+                    <div className="text-yellow-400 text-xs">
+                      Stopped early — {msgResult.notReceived ?? 0} still haven't received this message. Use "Resend to not-received".
+                    </div>
+                  )}
+                  {msgResult.failedList && msgResult.failedList.length > 0 && (
+                    <div className="text-red-400 text-xs mt-1 space-y-0.5">
+                      {msgResult.failedList.map((f, i) => <div key={i}>{f.name}: {f.error}</div>)}
+                    </div>
+                  )}
+                </div>
+              ))}
+
+              {/* Tracked messages (this browser) */}
+              {waCampaigns.length > 0 && (
+                <div className="pt-3 border-t border-gray-800 space-y-2">
+                  <button
+                    onClick={() => setWaTrackedOpen((v) => !v)}
+                    className="flex items-center gap-2 text-sm text-gray-400 hover:text-white"
+                  >
+                    <History className="w-4 h-4" />
+                    Tracked messages (this browser) ({waCampaigns.length})
+                    <span className="text-gray-600">{waTrackedOpen ? "▲" : "▼"}</span>
+                  </button>
+                  {waTrackedOpen && (
+                    <div className="space-y-2">
+                      {waCampaigns.map((c) => {
+                        const receivedCount = c.received.length;
+                        const failedCount = Object.keys(c.failed).length;
+                        const unreceived = notReceivedIds(c).length;
+                        const isCurrent = waCampaign?.fp === c.fp;
+                        return (
+                          <div
+                            key={c.fp}
+                            className={`rounded-lg border p-2.5 text-xs space-y-1 ${isCurrent ? "border-green-800 bg-gray-800/60" : "border-gray-800 bg-gray-900"}`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="text-gray-300 truncate">{c.label || "(empty message)"}</div>
+                                <div className="text-gray-500">
+                                  {new Date(c.updatedAt).toLocaleString()} · {c.target}
+                                  {isCurrent && <span className="text-green-400"> · composing now</span>}
+                                </div>
+                              </div>
+                              <div className="flex gap-1 shrink-0">
+                                {unreceived > 0 && !msgSending && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-7 px-2 text-xs text-green-400 hover:text-green-300"
+                                    onClick={() => {
+                                      setWaCampaign(c);
+                                      void runWaSend(notReceivedIds(c), c, { noPhone: 0, duplicatePhone: 0, alreadyReceived: 0 });
+                                    }}
+                                  >
+                                    <RotateCcw className="w-3.5 h-3.5 mr-1" />
+                                    Resend ({unreceived})
+                                  </Button>
+                                )}
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-7 px-2 text-xs text-gray-400 hover:text-white"
+                                  onClick={() => {
+                                    setMsgText(c.message);
+                                    setMsgLinkUrl(c.linkUrl);
+                                    setMsgImageUrl(c.imageUrl);
+                                  }}
+                                >
+                                  Load
+                                </Button>
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="h-7 px-2 text-red-400 hover:text-red-300"
+                                  onClick={() => removeTrackedCampaign(c.fp)}
+                                  aria-label="Forget this tracked message"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </Button>
+                              </div>
+                            </div>
+                            <div className="text-gray-400">
+                              ✅ {receivedCount} received · ❌ {failedCount} failed · ⏳ {unreceived} not received (of {c.targeted.length})
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               )}
