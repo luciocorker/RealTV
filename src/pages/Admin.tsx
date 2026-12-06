@@ -18,7 +18,7 @@ import {
 } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
-import { Users, CheckCircle, XCircle, Shield, Search, Send, MessageSquare, ImagePlus, X, Upload, Trash2, Pencil, Check, UserPlus, Mail, Store, Coins, KeyRound, History, RotateCcw, Square } from "lucide-react";
+import { Users, CheckCircle, XCircle, Shield, Search, Send, MessageSquare, ImagePlus, X, Upload, Trash2, Pencil, UserPlus, Mail, Store, Coins, KeyRound, History, RotateCcw, Square } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import {
   AlertDialog,
@@ -39,6 +39,7 @@ import {
 } from "@/components/ui/dialog";
 import { Label } from "@/components/ui/label";
 import { Progress } from "@/components/ui/progress";
+import { EFTApprovals } from "@/components/admin/EFTApprovals";
 import {
   applyResults,
   computeFingerprint,
@@ -66,6 +67,24 @@ interface SubscriptionUser {
   created_by: string | null;
   created_at: string;
 }
+
+const EXPIRY_DURATIONS = [
+  { months: 1, label: "1 month" },
+  { months: 2, label: "2 months" },
+  { months: 3, label: "3 months" },
+  { months: 6, label: "6 months" },
+  { months: 12, label: "1 year" },
+];
+
+const addMonthsToDate = (date: Date, months: number) => {
+  const result = new Date(date);
+  const day = result.getDate();
+  result.setDate(1);
+  result.setMonth(result.getMonth() + months);
+  const lastDayOfMonth = new Date(result.getFullYear(), result.getMonth() + 1, 0).getDate();
+  result.setDate(Math.min(day, lastDayOfMonth));
+  return result;
+};
 
 export default function AdminPage() {
   const { user, login } = useAuth();
@@ -124,7 +143,6 @@ export default function AdminPage() {
 
   // Expiry date editing
   const [editingExpiryId, setEditingExpiryId] = useState<string | null>(null);
-  const [editingExpiryValue, setEditingExpiryValue] = useState("");
   const [savingExpiryId, setSavingExpiryId] = useState<string | null>(null);
 
   // Password reset
@@ -149,7 +167,7 @@ export default function AdminPage() {
   const [createUserError, setCreateUserError] = useState("");
 
   // View toggle: user subscriptions vs reseller management
-  const [view, setView] = useState<"users" | "resellers">("users");
+  const [view, setView] = useState<"users" | "resellers" | "eft">("users");
 
   // Reseller management
   const [createResellerOpen, setCreateResellerOpen] = useState(false);
@@ -316,6 +334,7 @@ export default function AdminPage() {
             target: "selected",
             userIds: chunk,
             adminUserId: user.id,
+            campaignKey: campaign.fp,
             ...(campaign.linkUrl.trim() ? { linkUrl: campaign.linkUrl.trim() } : {}),
             ...(campaign.imageUrl.trim() ? { imageUrl: campaign.imageUrl.trim() } : {}),
           }),
@@ -324,8 +343,8 @@ export default function AdminPage() {
         let data;
         try { data = JSON.parse(text); } catch { throw new Error(`Status ${response.status}: ${text.slice(0, 200)}`); }
         if (!response.ok) throw new Error(data.error || `Status ${response.status}: ${text.slice(0, 200)}`);
-        if (data.version !== 2 || !Array.isArray(data.results)) {
-          throw new Error(`The deployed send-bulk-whatsapp function is out of date (version ${data.version ?? "old"}). In Supabase → Edge Functions → send-bulk-whatsapp, paste the updated code and click Deploy, then try again.`);
+        if (data.version !== 3 || !Array.isArray(data.results)) {
+          throw new Error(`The deployed send-bulk-whatsapp function is out of date (version ${data.version ?? "old"}). Deploy the updated function from supabase/functions/send-bulk-whatsapp, then try again.`);
         }
         const results: WaCampaignResult[] = data.results;
         sent += results.filter((r) => r.status === "sent").length;
@@ -366,7 +385,7 @@ export default function AdminPage() {
     } else if (failed > 0) {
       toast({ title: `${failed} WhatsApp message${failed === 1 ? "" : "s"} failed`, description: `${sent} sent. Failed recipients are listed in the result — use "Resend to not-received" to retry.`, variant: "destructive" });
     } else {
-      toast({ title: "WhatsApp messages sent", description: `${sent} accepted by WhatsApp${remaining > 0 ? ` · ${remaining} still not received` : ""}.` });
+      toast({ title: "WhatsApp messages queued", description: `${sent} accepted by Reawap${remaining > 0 ? ` · ${remaining} still not queued` : ""}.` });
     }
   };
 
@@ -578,21 +597,21 @@ export default function AdminPage() {
     setDeleteTarget(null);
   };
 
-  const startEditExpiry = (userId: string, currentDate: string) => {
+  const startEditExpiry = (userId: string) => {
     setEditingExpiryId(userId);
-    // Format as YYYY-MM-DD for the date input
-    const d = currentDate ? new Date(currentDate) : new Date();
-    const yyyy = d.getFullYear();
-    const mm = String(d.getMonth() + 1).padStart(2, "0");
-    const dd = String(d.getDate()).padStart(2, "0");
-    setEditingExpiryValue(`${yyyy}-${mm}-${dd}`);
   };
 
-  const saveExpiry = async (userId: string) => {
-    if (!editingExpiryValue) return;
+  const saveExpiry = async (userId: string, months: number) => {
     setSavingExpiryId(userId);
     try {
-      const isoDate = new Date(editingExpiryValue + "T00:00:00").toISOString();
+      const now = new Date();
+      const currentExpiry = users.find((u) => u.id === userId)?.expiration_date;
+      const parsedExpiry = currentExpiry ? new Date(currentExpiry) : null;
+      const baseDate = parsedExpiry && !Number.isNaN(parsedExpiry.getTime()) && parsedExpiry > now
+        ? parsedExpiry
+        : now;
+      baseDate.setHours(0, 0, 0, 0);
+      const isoDate = addMonthsToDate(baseDate, months).toISOString();
       const res = await fetch(`${SUPABASE_URL}/rest/v1/users?id=eq.${userId}`, {
         method: "PATCH",
         headers: { ...DB_HEADERS, "Prefer": "return=minimal" },
@@ -735,7 +754,7 @@ export default function AdminPage() {
       await fetch(`${SUPABASE_URL}/functions/v1/send-bulk-whatsapp`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "Authorization": `Bearer ${ANON_KEY}`, "apikey": ANON_KEY },
-        body: JSON.stringify({ message, target: "selected", userIds: [newUser.id], adminUserId: user!.id }),
+        body: JSON.stringify({ message, target: "selected", userIds: [newUser.id], adminUserId: user!.id, campaignKey: `welcome-${newUser.id}` }),
       });
 
       await fetchUsers();
@@ -885,13 +904,19 @@ export default function AdminPage() {
               >
                 Resellers
               </button>
+              <button
+                onClick={() => setView("eft")}
+                className={`px-3 py-1.5 rounded-md text-sm font-medium transition-colors flex-1 ${view === "eft" ? "bg-red-600 text-white" : "text-gray-400 hover:text-white"}`}
+              >
+                EFT Proofs
+              </button>
             </div>
             {view === "users" ? (
               <Button variant="outline" size="sm" onClick={() => { setCreateUserError(""); setCreateUserOpen(true); }}>
                 <UserPlus className="w-4 h-4 mr-1.5" />
                 Create User
               </Button>
-            ) : (
+            ) : view === "resellers" ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -904,15 +929,19 @@ export default function AdminPage() {
                 <UserPlus className="w-4 h-4 mr-1.5" />
                 Create Reseller
               </Button>
+            ) : null}
+            {view !== "eft" && (
+              <Button variant="outline" size="sm" onClick={fetchUsers} disabled={loading}>
+                {loading ? "Refreshing..." : "Refresh"}
+              </Button>
             )}
-            <Button variant="outline" size="sm" onClick={fetchUsers} disabled={loading}>
-              {loading ? "Refreshing..." : "Refresh"}
-            </Button>
           </div>
         </div>
 
         {/* Stats Cards — click to filter */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
+        {view === "eft" && user && <EFTApprovals adminUserId={user.id} />}
+
+        {view === "users" && <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 sm:gap-4">
           <Card
             className={`bg-gray-900 border-2 cursor-pointer transition-colors ${
               statusFilter === "all" ? "border-blue-500" : "border-gray-800 hover:border-gray-600"
@@ -988,7 +1017,7 @@ export default function AdminPage() {
               </div>
             </CardContent>
           </Card>
-        </div>
+        </div>}
 
         {/* Resellers management */}
         {view === "resellers" && (
@@ -1250,17 +1279,19 @@ export default function AdminPage() {
                           </div>
                           <div className="flex items-center justify-between pl-6 pt-1 border-t border-gray-800">
                             {editingExpiryId === u.id ? (
-                              <div className="flex items-center gap-1">
-                                <input
-                                  type="date"
-                                  value={editingExpiryValue}
-                                  onChange={(e) => setEditingExpiryValue(e.target.value)}
-                                  className="bg-gray-800 border border-gray-600 text-white text-sm rounded px-2 py-1"
-                                  autoFocus
-                                />
-                                <Button variant="ghost" size="sm" className="text-green-400 hover:text-green-300 px-1" onClick={() => saveExpiry(u.id)} disabled={savingExpiryId === u.id}>
-                                  <Check className="w-4 h-4" />
-                                </Button>
+                              <div className="flex flex-wrap items-center gap-1">
+                                {EXPIRY_DURATIONS.map(({ months, label }) => (
+                                  <Button
+                                    key={months}
+                                    variant="outline"
+                                    size="sm"
+                                    className="h-7 border-gray-700 px-2 text-xs text-gray-300 hover:bg-gray-800 hover:text-white"
+                                    onClick={() => saveExpiry(u.id, months)}
+                                    disabled={savingExpiryId === u.id}
+                                  >
+                                    {savingExpiryId === u.id ? "..." : label}
+                                  </Button>
+                                ))}
                                 <Button variant="ghost" size="sm" className="text-gray-400 hover:text-white px-1" onClick={() => setEditingExpiryId(null)} disabled={savingExpiryId === u.id}>
                                   <X className="w-4 h-4" />
                                 </Button>
@@ -1268,7 +1299,7 @@ export default function AdminPage() {
                             ) : (
                               <button
                                 className="flex items-center gap-1 text-gray-400 text-sm hover:text-white transition-colors"
-                                onClick={() => startEditExpiry(u.id, u.expiration_date)}
+                                onClick={() => startEditExpiry(u.id)}
                               >
                                 {u.expiration_date ? new Date(u.expiration_date).toLocaleDateString("en-ZA") : "No expiry"}
                                 <Pencil className="w-3 h-3 ml-1" />
@@ -1353,23 +1384,19 @@ export default function AdminPage() {
                         </TableCell>
                         <TableCell className="text-gray-300">
                           {editingExpiryId === u.id ? (
-                            <div className="flex items-center gap-1">
-                              <input
-                                type="date"
-                                value={editingExpiryValue}
-                                onChange={(e) => setEditingExpiryValue(e.target.value)}
-                                className="bg-gray-800 border border-gray-600 text-white text-sm rounded px-2 py-1"
-                                autoFocus
-                              />
-                              <Button
-                                variant="ghost"
-                                size="sm"
-                                className="text-green-400 hover:text-green-300 px-1"
-                                onClick={() => saveExpiry(u.id)}
-                                disabled={savingExpiryId === u.id}
-                              >
-                                <Check className="w-4 h-4" />
-                              </Button>
+                            <div className="flex min-w-[220px] flex-wrap items-center gap-1">
+                              {EXPIRY_DURATIONS.map(({ months, label }) => (
+                                <Button
+                                  key={months}
+                                  variant="outline"
+                                  size="sm"
+                                  className="h-7 border-gray-700 px-2 text-xs text-gray-300 hover:bg-gray-800 hover:text-white"
+                                  onClick={() => saveExpiry(u.id, months)}
+                                  disabled={savingExpiryId === u.id}
+                                >
+                                  {savingExpiryId === u.id ? "..." : label}
+                                </Button>
+                              ))}
                               <Button
                                 variant="ghost"
                                 size="sm"
@@ -1391,7 +1418,7 @@ export default function AdminPage() {
                                 variant="ghost"
                                 size="sm"
                                 className="opacity-0 group-hover:opacity-100 text-gray-500 hover:text-white px-1 h-auto py-0"
-                                onClick={() => startEditExpiry(u.id, u.expiration_date)}
+                                onClick={() => startEditExpiry(u.id)}
                               >
                                 <Pencil className="w-3 h-3" />
                               </Button>

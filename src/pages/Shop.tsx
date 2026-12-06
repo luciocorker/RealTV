@@ -100,8 +100,8 @@ const premiumPlans = [
   {
     id: "std-premium-monthly",
     title: "Premium Monthly",
-    price: 230,
-    priceLabel: "R230",
+    price: 250,
+    priceLabel: "R250",
     period: "month",
     features: [
       "1000+ live channels",

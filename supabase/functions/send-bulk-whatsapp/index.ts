@@ -17,17 +17,16 @@ serve(async (req) => {
     const supabaseServiceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
     const supabase = createClient(supabaseUrl, supabaseServiceKey);
 
-    const instanceId = Deno.env.get("GREEN_API_INSTANCE_ID");
-    const apiToken = Deno.env.get("GREEN_API_TOKEN");
+    const apiToken = Deno.env.get("REAWAP_API_KEY");
 
-    if (!instanceId || !apiToken) {
+    if (!apiToken) {
       return new Response(
-        JSON.stringify({ error: "Green API credentials not configured" }),
+        JSON.stringify({ error: "Reawap API key not configured" }),
         { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
 
-    const { message, target, userIds, linkUrl, imageUrl, adminUserId } = await req.json();
+    const { message, target, userIds, linkUrl, imageUrl, adminUserId, campaignKey } = await req.json();
 
     // Verify the caller is an admin via adminUserId database lookup
     if (!adminUserId) {
@@ -48,6 +47,13 @@ serve(async (req) => {
     if (!message || !target) {
       return new Response(
         JSON.stringify({ error: "message and target are required" }),
+        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    if (imageUrl && (!/^https:\/\//i.test(imageUrl) || !URL.canParse(imageUrl))) {
+      return new Response(
+        JSON.stringify({ error: "Image URL must be a public HTTPS URL" }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
       );
     }
@@ -111,6 +117,9 @@ serve(async (req) => {
         phone = "27" + phone.slice(1);
       }
 
+      // Reawap expects E.164 format.
+      if (!phone.startsWith("+")) phone = `+${phone}`;
+
       // Personalize message
       const personalizedMessage = message
         .replace(/\{name\}/gi, user.name || "Customer")
@@ -122,47 +131,34 @@ serve(async (req) => {
         : personalizedMessage;
 
       try {
-        let waResponse;
+        const keyInput = `${campaignKey || `message-${adminUserId}`}:${user.id}`;
+        const keyDigest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(keyInput));
+        const idempotencyKey = `realtv-${Array.from(new Uint8Array(keyDigest)).map((b) => b.toString(16).padStart(2, "0")).join("")}`;
+        const waResponse = await fetch("https://reawap.com/api/v1/messages", {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${apiToken}`,
+            "Content-Type": "application/json",
+            "Idempotency-Key": idempotencyKey,
+          },
+          body: JSON.stringify({
+            to: phone,
+            text: fullMessage,
+            ...(imageUrl ? { type: "image", mediaUrl: imageUrl } : {}),
+          }),
+        });
 
-        if (imageUrl) {
-          // Send image with caption using sendFileByUrl
-          const fileName = imageUrl.split("/").pop()?.split("?")[0] || "image.jpg";
-          waResponse = await fetch(
-            `https://api.green-api.com/waInstance${instanceId}/sendFileByUrl/${apiToken}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                chatId: `${phone}@c.us`,
-                urlFile: imageUrl,
-                fileName,
-                caption: fullMessage,
-              }),
-            }
-          );
-        } else {
-          waResponse = await fetch(
-            `https://api.green-api.com/waInstance${instanceId}/sendMessage/${apiToken}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                chatId: `${phone}@c.us`,
-                message: fullMessage,
-                linkPreview: !!linkUrl,
-              }),
-            }
-          );
-        }
-
-        const waResult = await waResponse.json();
-        if (waResult.idMessage) {
+        const responseText = await waResponse.text();
+        let waResult: Record<string, unknown> = {};
+        try { waResult = responseText ? JSON.parse(responseText) : {}; } catch { waResult = { body: responseText }; }
+        if (waResponse.status === 202) {
           sent++;
           results.push({ userId: user.id, status: "sent" });
         } else {
           failed++;
-          errors.push(`${user.name || user.username}: ${JSON.stringify(waResult)}`);
-          results.push({ userId: user.id, status: "failed", error: JSON.stringify(waResult) });
+          const error = `${waResponse.status}: ${JSON.stringify(waResult)}`;
+          errors.push(`${user.name || user.username}: ${error}`);
+          results.push({ userId: user.id, status: "failed", error });
         }
       } catch (err) {
         failed++;
@@ -170,13 +166,12 @@ serve(async (req) => {
         results.push({ userId: user.id, status: "failed", error: err.message });
       }
 
-      // Small delay to avoid rate limiting
-      await new Promise((r) => setTimeout(r, 500));
+      // Reawap queues messages and applies pacing itself.
     }
 
     return new Response(
       JSON.stringify({
-        version: 2,
+        version: 3,
         total: usersWithPhone.length,
         sent,
         failed,

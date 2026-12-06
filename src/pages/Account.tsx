@@ -27,7 +27,7 @@ import {
 } from "lucide-react";
 
 export default function Account() {
-  const { user, isLoading, login, register, logout, updatePassword, refreshUser } = useAuth();
+  const { user, isLoading, login, sendSignupOtp, register, logout, updatePassword, refreshUser } = useAuth();
   const { toast } = useToast();
   const navigate = useNavigate();
 
@@ -44,6 +44,9 @@ export default function Account() {
   const [regPassword, setRegPassword] = useState("");
   const [regConfirmPw, setRegConfirmPw] = useState("");
   const [regWhatsApp, setRegWhatsApp] = useState("");
+  const [regOtpCode, setRegOtpCode] = useState("");
+  const [otpSent, setOtpSent] = useState(false);
+  const [otpLoading, setOtpLoading] = useState(false);
   const [regAccountType, setRegAccountType] = useState<"standard" | "premium">("standard");
   const [showRegPassword, setShowRegPassword] = useState(false);
   const [regLoading, setRegLoading] = useState(false);
@@ -82,6 +85,10 @@ export default function Account() {
       toast({ title: "Error", description: "Please fill in all fields", variant: "destructive" });
       return;
     }
+    if (!otpSent || !/^\d{6}$/.test(regOtpCode)) {
+      toast({ title: "Error", description: "Enter the 6-digit code sent to your WhatsApp", variant: "destructive" });
+      return;
+    }
     if (regPassword !== regConfirmPw) {
       toast({ title: "Error", description: "Passwords don't match", variant: "destructive" });
       return;
@@ -96,6 +103,7 @@ export default function Account() {
       password: regPassword,
       name: regName.trim(),
       whatsapp_number: regWhatsApp.trim(),
+      otp_code: regOtpCode,
       account_type: regAccountType,
     });
     setRegLoading(false);
@@ -104,6 +112,31 @@ export default function Account() {
     } else {
       setShowTrialModal(true);
     }
+  };
+
+  const handleSendSignupOtp = async () => {
+    if (!regName.trim() || !regUsername.trim() || !regWhatsApp.trim() || !regPassword) {
+      toast({ title: "Error", description: "Fill in your name, email, WhatsApp number, and password first", variant: "destructive" });
+      return;
+    }
+    if (regPassword !== regConfirmPw) {
+      toast({ title: "Error", description: "Passwords don't match", variant: "destructive" });
+      return;
+    }
+    if (regPassword.length < 8) {
+      toast({ title: "Error", description: "Password must be at least 8 characters", variant: "destructive" });
+      return;
+    }
+    setOtpLoading(true);
+    const result = await sendSignupOtp(regUsername.trim(), regWhatsApp.trim());
+    setOtpLoading(false);
+    if (!result.success) {
+      toast({ title: "Could not send code", description: result.error, variant: "destructive" });
+      return;
+    }
+    setOtpSent(true);
+    setRegOtpCode("");
+    toast({ title: "WhatsApp code sent", description: `Check ${regWhatsApp.trim()} for your 6-digit code.` });
   };
 
   const handleChangePassword = async (e: React.FormEvent) => {
@@ -242,6 +275,7 @@ export default function Account() {
                 <Input
                   id="regUsername"
                   value={regUsername}
+                  disabled={otpSent || otpLoading}
                   onChange={(e) => setRegUsername(e.target.value)}
                   placeholder="Enter your email"
                   autoComplete="username"
@@ -253,12 +287,12 @@ export default function Account() {
                 <Input
                   id="regWhatsApp"
                   value={regWhatsApp}
+                  disabled={otpSent || otpLoading}
                   onChange={(e) => setRegWhatsApp(e.target.value.replace(/\D/g, ""))}
                   placeholder="e.g. 0812345678"
                   type="tel"
                 />
               </div>
-
               <div className="space-y-2">
                 <Label htmlFor="regPassword">Password</Label>
                 <div className="relative">
@@ -266,6 +300,7 @@ export default function Account() {
                     id="regPassword"
                     type={showRegPassword ? "text" : "password"}
                     value={regPassword}
+                    disabled={otpSent || otpLoading}
                     onChange={(e) => setRegPassword(e.target.value)}
                     placeholder="Create a password"
                     autoComplete="new-password"
@@ -285,12 +320,54 @@ export default function Account() {
                   id="regConfirmPw"
                   type="password"
                   value={regConfirmPw}
+                  disabled={otpSent || otpLoading}
                   onChange={(e) => setRegConfirmPw(e.target.value)}
                   placeholder="Confirm your password"
                   autoComplete="new-password"
                 />
               </div>
-              <Button type="submit" className="w-full" size="lg" disabled={regLoading}>
+              {!otpSent ? (
+                <Button type="button" variant="outline" className="w-full" onClick={() => handleSendSignupOtp()} disabled={otpLoading}>
+                  {otpLoading ? (
+                    <>
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      Sending code...
+                    </>
+                  ) : (
+                    "Send verification code on WhatsApp"
+                  )}
+                </Button>
+              ) : (
+                <div className="space-y-2">
+                  <Label htmlFor="regOtpCode">WhatsApp verification code</Label>
+                  <Input
+                    id="regOtpCode"
+                    value={regOtpCode}
+                    onChange={(e) => setRegOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                    placeholder="Enter 6-digit code"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    We sent a code to {regWhatsApp}.{" "}
+                    <button
+                      type="button"
+                      className="font-medium text-primary hover:underline"
+                      onClick={() => {
+                        setOtpSent(false);
+                        setRegOtpCode("");
+                      }}
+                    >
+                      Change email or WhatsApp number
+                    </button>
+                  </p>
+                  <Button type="button" variant="link" className="h-auto p-0" onClick={handleSendSignupOtp} disabled={otpLoading}>
+                    Resend code
+                  </Button>
+                </div>
+              )}
+              <Button type="submit" className="w-full" size="lg" disabled={regLoading || !otpSent || regOtpCode.length !== 6}>
                 {regLoading ? (
                   <>
                     <Loader2 className="mr-2 h-4 w-4 animate-spin" />

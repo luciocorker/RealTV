@@ -1,8 +1,7 @@
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { CheckCircle, Loader2, AlertCircle, Clock } from "lucide-react";
+import { Loader2, AlertCircle, Clock } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { supabase } from "@/lib/supabase";
 
 interface OrderDetails {
   reference: string;
@@ -26,9 +25,8 @@ interface OrderDetails {
 export default function OrderSuccess() {
   const navigate = useNavigate();
   const [orderDetails, setOrderDetails] = useState<OrderDetails | null>(null);
-  const [status, setStatus] = useState<"loading" | "verifying" | "success" | "error" | "no-order">("loading");
+  const [status, setStatus] = useState<"loading" | "pending" | "error" | "no-order">("loading");
   const [errorMessage, setErrorMessage] = useState("");
-  const [attempts, setAttempts] = useState(0);
 
   useEffect(() => {
     const processOrder = async () => {
@@ -40,7 +38,14 @@ export default function OrderSuccess() {
         return;
       }
 
-      const order: OrderDetails = JSON.parse(storedOrder);
+      let order: OrderDetails;
+      try {
+        order = JSON.parse(storedOrder);
+      } catch {
+        localStorage.removeItem("pendingTVBoxOrder");
+        setStatus("no-order");
+        return;
+      }
       setOrderDetails(order);
 
       // Only process if order is less than 1 hour old
@@ -53,67 +58,10 @@ export default function OrderSuccess() {
         return;
       }
 
-      setStatus("verifying");
-
-      try {
-        // Yoco redirected here = payment succeeded
-        // Mark order as paid in database
-        await supabase
-          .from("tv_box_orders")
-          .update({ payment_status: "paid" })
-          .eq("payment_reference", order.reference);
-
-        // Extend line for standard subscriptions
-        if (order.standardSubPlanIds && order.standardSubPlanIds.length > 0 && order.email) {
-          for (const planId of order.standardSubPlanIds) {
-            try {
-              console.log(`Extending line for ${order.email}, plan: ${planId}`);
-              const extendResponse = await fetch(
-                "https://bdtgjltygenmxlrifeds.supabase.co/functions/v1/extend-line",
-                {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    userEmail: order.email,
-                    planId: planId,
-                  }),
-                }
-              );
-              const extendResult = await extendResponse.json();
-              if (extendResult.success) {
-                console.log(`Line extended successfully:`, extendResult);
-              } else {
-                console.error(`Failed to extend line:`, extendResult);
-              }
-            } catch (extendError) {
-              console.error(`Error extending line:`, extendError);
-            }
-          }
-        }
-
-        // Send WhatsApp notifications (admin + customer).
-        // The webhook may also attempt this, but the notified flag prevents duplicates.
-        try {
-          await fetch(
-            "https://bdtgjltygenmxlrifeds.supabase.co/functions/v1/send-order-notification",
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ reference: order.reference }),
-            }
-          );
-        } catch (waError) {
-          console.error("WhatsApp notification failed:", waError);
-        }
-
-        // Clear the stored order
-        localStorage.removeItem("pendingTVBoxOrder");
-        setStatus("success");
-      } catch (err) {
-        console.error("Error:", err);
-        setStatus("error");
-        setErrorMessage("Something went wrong. Please contact support.");
-      }
+      // A browser redirect is not proof of payment. EFT orders are processed by
+      // the signed Reawap proof workflow, which performs the server-side update.
+      localStorage.removeItem("pendingTVBoxOrder");
+      setStatus("pending");
     };
 
     processOrder();
@@ -125,18 +73,6 @@ export default function OrderSuccess() {
         <div className="text-center">
           <Loader2 className="h-8 w-8 animate-spin mx-auto mb-4 text-primary" />
           <p className="text-muted-foreground">Loading order details...</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (status === "verifying") {
-    return (
-      <div className="min-h-screen bg-background flex items-center justify-center">
-        <div className="text-center">
-          <Loader2 className="h-8 w-8 animate-spin mx-auto mb-4 text-primary" />
-          <p className="text-muted-foreground mb-2">Verifying payment with Yoco...</p>
-          <p className="text-sm text-muted-foreground">Attempt {attempts + 1} of 15</p>
         </div>
       </div>
     );
@@ -178,22 +114,24 @@ export default function OrderSuccess() {
     <div className="min-h-screen bg-background flex items-center justify-center px-4">
       <div className="max-w-md w-full text-center">
         <div className="mb-6">
-          <CheckCircle className="h-20 w-20 text-green-500 mx-auto" />
+          <Clock className="h-20 w-20 text-yellow-500 mx-auto" />
         </div>
         
         <h1 className="text-3xl font-bold text-foreground mb-4">
-          Payment Successful!
+          Payment Proof Pending
         </h1>
         
         <p className="text-muted-foreground mb-6">
-          Thank you for your order, {orderDetails?.fullName}!
+          Thank you for your order, {orderDetails?.fullName}. A redirect does not confirm an EFT. Send your proof of payment with the exact order reference so it can be checked.
         </p>
+
+        {orderDetails?.reference && <p className="text-sm text-muted-foreground mb-6">Order reference: <strong className="text-foreground">{orderDetails.reference}</strong></p>}
 
         {orderDetails?.hasSubscription && (
           <div className="bg-card rounded-lg p-4 mb-4 text-left border border-border">
             <p className="text-sm text-muted-foreground mb-1">Subscription:</p>
             <p className="text-foreground font-semibold">{orderDetails.subscriptions?.join(", ")}</p>
-            <p className="text-sm text-green-500 mt-1">Your subscription has been activated</p>
+            <p className="text-sm text-yellow-500 mt-1">Your subscription is not activated until payment proof is matched.</p>
           </div>
         )}
 
@@ -210,10 +148,7 @@ export default function OrderSuccess() {
           </>
         )}
 
-        <p className="text-sm text-muted-foreground mb-6">
-          We've sent your order details via WhatsApp. You'll receive a confirmation 
-          and delivery updates soon.
-        </p>
+        <p className="text-sm text-muted-foreground mb-6">When the payment reference and amount match your order, subscription days are added automatically. This document check does not confirm that the bank has settled the transfer.</p>
 
         <Button onClick={() => navigate("/")} size="lg" className="w-full">
           Back to Home

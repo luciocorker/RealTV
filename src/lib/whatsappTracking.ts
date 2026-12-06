@@ -25,7 +25,7 @@ export interface WaCampaign {
   updatedAt: string;
   /** User ids this message should reach */
   targeted: string[];
-  /** User ids confirmed accepted by Green API */
+  /** User ids accepted into Reawap's sending queue */
   received: string[];
   /** userId -> failure reason */
   failed: Record<string, string>;

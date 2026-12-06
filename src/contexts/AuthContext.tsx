@@ -1,4 +1,5 @@
-import { createContext, useContext, useState, useEffect, useRef, ReactNode } from "react";
+import { createContext, useContext, useState, useEffect, ReactNode } from "react";
+import { supabase } from "@/lib/supabase";
 
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL as string;
 const ANON_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_DEFAULT_KEY as string;
@@ -19,7 +20,8 @@ interface AuthContextType {
   user: UserProfile | null;
   isLoading: boolean;
   login: (username: string, password: string) => Promise<{ success: boolean; error?: string }>;
-  register: (fields: { username: string; password: string; name: string; whatsapp_number: string; account_type?: string }) => Promise<{ success: boolean; error?: string }>;
+  sendSignupOtp: (email: string, phone: string) => Promise<{ success: boolean; error?: string }>;
+  register: (fields: { username: string; password: string; name: string; whatsapp_number: string; otp_code: string; account_type?: string }) => Promise<{ success: boolean; error?: string }>;
   logout: () => Promise<void>;
   updatePassword: (currentPassword: string, newPassword: string) => Promise<{ success: boolean; error?: string }>;
   refreshUser: () => Promise<void>;
@@ -32,8 +34,6 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [isLoading, setIsLoading] = useState(true);
-  const isRegistering = useRef(false);
-
   const fetchProfileById = async (id: string): Promise<UserProfile | null> => {
     const res = await fetch(
       `${SUPABASE_URL}/rest/v1/users?id=eq.${id}&select=${encodeURIComponent(USER_SELECT)}&limit=1`,
@@ -93,74 +93,55 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return { success: true };
   };
 
-  const register = async (fields: { username: string; password: string; name: string; whatsapp_number: string; account_type?: string }) => {
-    const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
-    const ANON_KEY = import.meta.env.VITE_SUPABASE_PUBLISHABLE_DEFAULT_KEY;
-    const headers = { "apikey": ANON_KEY, "Authorization": `Bearer ${ANON_KEY}`, "Content-Type": "application/json" };
-
-    // Check for duplicate username / WhatsApp
-    const [usernameRes, waRes] = await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/users?username=eq.${encodeURIComponent(fields.username)}&select=id&limit=1`, { headers }),
-      fetch(`${SUPABASE_URL}/rest/v1/users?whatsapp_number=eq.${encodeURIComponent(fields.whatsapp_number)}&select=id&limit=1`, { headers }),
-    ]);
-    const [existingUsers, existingWa] = await Promise.all([usernameRes.json(), waRes.json()]);
-    if (existingUsers?.length > 0) return { success: false, error: "Username already taken" };
-    if (existingWa?.length > 0) return { success: false, error: "This WhatsApp number is already registered to an account." };
-
-    // Verify WhatsApp number — 5s timeout
+  const sendSignupOtp = async (email: string, phone: string) => {
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
-      const waCheckRes = await fetch(`${SUPABASE_URL}/functions/v1/check-whatsapp`, {
-        method: "POST", headers, body: JSON.stringify({ phone: fields.whatsapp_number }), signal: controller.signal,
+      const response = await fetch(`${SUPABASE_URL}/functions/v1/email-otp-signup`, {
+        method: "POST",
+        headers: DB_JSON_HEADERS,
+        body: JSON.stringify({ action: "send_otp", email, phone }),
       });
-      clearTimeout(timer);
-      const waCheck = await waCheckRes.json();
-      if (!waCheck.exists) return { success: false, error: "WhatsApp number not valid. Please enter a valid WhatsApp number." };
+      const data = await response.json().catch(() => ({})) as { error?: string };
+      return response.ok
+        ? { success: true }
+        : { success: false, error: data.error || "Could not send the WhatsApp code. Please try again." };
     } catch {
-      // Timeout or network error — fail open
+      return { success: false, error: "Could not send the WhatsApp code. Please try again." };
     }
+  };
 
-    isRegistering.current = true;
-    const trialExpiry = new Date();
-    trialExpiry.setDate(trialExpiry.getDate() + 1);
-
-    // Create Supabase Auth account via raw fetch
-    const signUpRes = await fetch(`${SUPABASE_URL}/auth/v1/signup`, {
-      method: "POST", headers, body: JSON.stringify({ email: fields.username, password: fields.password }),
-    });
-    const authData = await signUpRes.json();
-    if (!signUpRes.ok || !authData.user) {
-      isRegistering.current = false;
-      return { success: false, error: authData.error_description || authData.msg || "Registration failed" };
-    }
-    const userId = authData.user.id;
-
-    // Update the users row created by the DB trigger
-    const updateRes = await fetch(
-      `${SUPABASE_URL}/rest/v1/users?id=eq.${userId}`,
-      {
-        method: "PATCH",
-        headers: { ...headers, "Prefer": "return=representation" },
+  const register = async (fields: { username: string; password: string; name: string; whatsapp_number: string; otp_code: string; account_type?: string }) => {
+    let response: Response;
+    try {
+      response = await fetch(`${SUPABASE_URL}/functions/v1/email-otp-signup`, {
+        method: "POST",
+        headers: DB_JSON_HEADERS,
         body: JSON.stringify({
-          name: fields.name,
-          whatsapp_number: fields.whatsapp_number,
-          user_type: fields.account_type === "premium" ? "premium" : "standard",
-          expiration_date: trialExpiry.toISOString(),
-          mobile_expiration_date: trialExpiry.toISOString(),
+          action: "register",
+          email: fields.username,
           password: fields.password,
+          name: fields.name,
+          phone: fields.whatsapp_number,
+          code: fields.otp_code,
+          account_type: fields.account_type,
         }),
-      }
-    );
-    const updatedRows = await updateRes.json();
-    if (!updateRes.ok || !updatedRows?.[0]) {
-      isRegistering.current = false;
-      return { success: false, error: "Profile setup failed" };
+      });
+    } catch {
+      return { success: false, error: "Could not reach the registration service. Please try again." };
     }
-    const profileData = updatedRows[0];
 
-    setUser(profileData);
-    isRegistering.current = false;
+    const data = await response.json().catch(() => ({})) as {
+      error?: string;
+      success?: boolean;
+      profile?: UserProfile;
+    };
+    if (!response.ok || !data.success || !data.profile) {
+      return { success: false, error: data.error || "Registration failed. Please try again." };
+    }
+
+    setUser(data.profile);
+    localStorage.setItem("realtv_user", JSON.stringify(data.profile));
+    const { error: signOutError } = await supabase.auth.signOut();
+    if (signOutError) console.error("Could not clear the signup auth session:", signOutError.message);
     return { success: true };
   };
 
@@ -168,7 +149,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null);
     localStorage.removeItem("realtv_user");
     // Fire-and-forget sign out of Supabase Auth if there was a session
-    fetch(`${SUPABASE_URL}/auth/v1/logout`, { method: "POST", headers: DB_HEADERS }).catch(() => {});
+    supabase.auth.signOut().catch((error: unknown) => {
+      console.error("Could not sign out of Supabase Auth:", error);
+    });
   };
 
   const updatePassword = async (currentPassword: string, newPassword: string) => {
@@ -205,7 +188,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <AuthContext.Provider value={{ user, isLoading, login, register, logout, updatePassword, refreshUser }}>
+    <AuthContext.Provider value={{ user, isLoading, login, sendSignupOtp, register, logout, updatePassword, refreshUser }}>
       {children}
     </AuthContext.Provider>
   );

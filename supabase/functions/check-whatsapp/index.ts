@@ -3,72 +3,68 @@ import { serve } from "https://deno.land/std@0.168.0/http/server.ts";
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
+  "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
 
 serve(async (req) => {
   if (req.method === "OPTIONS") {
     return new Response("ok", { headers: corsHeaders });
   }
+  if (req.method !== "POST") return json({ error: "Method not allowed" }, 405);
+
+  let body: { phone?: unknown };
+  try {
+    body = await req.json();
+  } catch {
+    return json({ error: "A valid JSON body is required" }, 400);
+  }
+
+  if (typeof body.phone !== "string" || !body.phone.trim()) {
+    return json({ error: "phone is required" }, 400);
+  }
+
+  let phone = body.phone.replace(/\D/g, "");
+  if (phone.startsWith("00")) phone = phone.slice(2);
+  if (phone.startsWith("0")) phone = `27${phone.slice(1)}`;
+  if (phone.length < 8 || phone.length > 15) {
+    return json({ error: "Enter a valid phone number in international format" }, 400);
+  }
+
+  const loginKey = Deno.env.get("REAWAP_LOGIN_KEY");
+  if (!loginKey) {
+    console.error("REAWAP_LOGIN_KEY is not configured");
+    return json({ error: "WhatsApp verification is not configured" }, 500);
+  }
 
   try {
-    const { phone } = await req.json();
-
-    if (!phone) {
-      return new Response(JSON.stringify({ error: "phone is required" }), {
-        status: 400,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    // Normalize SA numbers: 0xx -> 27xx
-    let normalized = phone.replace(/\D/g, "");
-    if (normalized.startsWith("0")) normalized = "27" + normalized.slice(1);
-
-    const instanceId = Deno.env.get("GREEN_API_INSTANCE_ID");
-    const apiToken = Deno.env.get("GREEN_API_TOKEN");
-
-    if (!instanceId || !apiToken) {
-      // Green API not configured — fail open so registration isn't blocked
-      return new Response(JSON.stringify({ exists: true }), {
-        status: 200,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const response = await fetch(
-      `https://api.green-api.com/waInstance${instanceId}/checkWhatsapp/${apiToken}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ phoneNumber: parseInt(normalized, 10) }),
-      }
-    );
-
-    if (!response.ok) {
-      // Green API request failed — fail open
-      console.error("checkWhatsapp HTTP error:", response.status);
-      return new Response(JSON.stringify({ exists: true }), {
-        status: 200,
-        headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
-
-    const data = await response.json();
-    console.log("checkWhatsapp result:", data);
-
-    // Only return false when Green API explicitly confirms the number doesn't exist
-    const exists = data.existsWhatsapp !== false;
-
-    return new Response(
-      JSON.stringify({ exists }),
-      { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
-  } catch (err) {
-    // Any unexpected error — fail open so registration isn't blocked
-    console.error("check-whatsapp error:", err);
-    return new Response(JSON.stringify({ exists: true }), {
-      status: 200,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
+    const response = await fetch("https://reawap.com/api/v1/contacts/check", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${loginKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ phone: `+${phone}` }),
     });
+
+    const result = await response.json();
+    if (!response.ok) {
+      console.error("Reawap contact check failed:", response.status);
+      return json({ error: "WhatsApp number could not be verified" }, 502);
+    }
+    if (typeof result.onWhatsApp !== "boolean") {
+      console.error("Reawap contact check returned an unexpected response");
+      return json({ error: "WhatsApp number could not be verified" }, 502);
+    }
+
+    return json({ exists: result.onWhatsApp });
+  } catch (error) {
+    console.error("Reawap contact check request failed:", error);
+    return json({ error: "WhatsApp number could not be verified" }, 502);
   }
 });
