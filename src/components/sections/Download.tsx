@@ -2,8 +2,7 @@ import { Download, Smartphone, Tv, Monitor } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import downloaderLogo from "@/assets/downloader.webp";
-const mobileApkUrl = "https://github.com/apprealtv/UK-EPG/raw/refs/heads/main/assets/realtv-mobile.apk";
-const tvApkUrl = "https://github.com/apprealtv/UK-EPG/raw/refs/heads/main/assets/realtv-tv-v9.apk";
+const mobileApkUrl = "https://github.com/luciocorker/RealTV/releases/download/1.1/realtv-mobile.apk";
 import PhoneMockup from "@/components/PhoneMockup";
 import TVMockup from "@/components/TVMockup";
 
@@ -83,19 +82,13 @@ export function DownloadSection() {
                   </p>
                 </div>
                 <TVMockup />
-                <Button asChild size="lg" className="bg-primary text-primary-foreground hover:bg-primary/90">
-                  <a href={tvApkUrl} target="_blank" rel="noopener noreferrer">
-                    <Download className="mr-2 h-5 w-5" />
-                    Download TV App
-                  </a>
-                </Button>
                 <div className="flex flex-col items-center gap-2 mt-2">
                   <p className="text-sm text-muted-foreground">Or use the Downloader app:</p>
                   <div className="flex flex-col items-center gap-2 rounded-xl border border-border bg-card/60 px-5 py-3">
                     <img src={downloaderLogo} alt="Downloader App" className="h-16 w-auto rounded-md" />
                     <div className="flex items-center gap-2">
                       <span className="text-sm text-muted-foreground">Enter code</span>
-                      <span className="text-lg font-bold tracking-widest text-primary">4556139</span>
+                      <span className="text-lg font-bold tracking-widest text-primary">4318931</span>
                     </div>
                   </div>
                 </div>
